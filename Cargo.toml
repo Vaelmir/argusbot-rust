@@ -1,0 +1,13 @@
+﻿[package]
+name = "horizon-mod-argusbot"
+version = "0.4.44"
+edition = "2024"
+publish = false
+description = "ArgusBot: Client-side farming bot for Horizon. No licensing, no Discord."
+
+# The mod's logic and its tests (`cargo test`): the same file the bundle adds to the game.
+[lib]
+path = "mixins/argusbot/runtime.rs"
+
+# Not part of any other workspace.
+[workspace]
