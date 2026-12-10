@@ -7,11 +7,23 @@ fn argusbot_movement(
     sneak: &mut bool,
 ) {
     use crate::game::kit_argusbot as m;
-    if !game.native_on(m::ID) || !m::started() {
+    if !game.on(m::ID) || !m::started() {
+        return;
+    }
+    if !m::screen_allows_bot(game) {
         return;
     }
     let c = m::current();
     if !c.enabled {
+        return;
+    }
+    // Don't fight knockback: while the hurt animation plays, leave movement to
+    // vanilla so the server sees the knockback (otherwise it flags AntiKB).
+    if game
+        .player
+        .as_ref()
+        .is_some_and(|p| p.health.hurt_animation_time > 0)
+    {
         return;
     }
     let task = m::task();

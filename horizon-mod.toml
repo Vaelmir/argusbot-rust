@@ -1,0 +1,208 @@
+api = "0.2"
+capabilities = ["registries"]
+description = "Client-side farming bot for Horizon. No licensing, no Discord. Migrated from the legacy .hnmod format and ported to the current native-hook API."
+id = "argusbot"
+name = "ArgusBot"
+side = "client"
+version = "0.4.44"
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+[[native.mixin]]
+helper = "src/mixins/tick.rs"
+id = "tick"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::client_tick_pre::Game<'_>::native_client_tick_pre"
+
+[[native.mixin.bindings]]
+name = "game"
+ty = "&mut crate::game::Game<'_>"
+value = "&mut *self"
+
+[[native.mixin]]
+helper = "src/mixins/hud.rs"
+id = "hud"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::render_gui_post::Game<'_>::native_render_gui_post"
+
+[[native.mixin.bindings]]
+name = "game"
+ty = "&crate::game::Game<'_>"
+value = "&*self"
+
+[[native.mixin.bindings]]
+name = "batch"
+ty = "&mut horizon_client::hud::HudBatch"
+value = "&mut *draw"
+
+[[native.mixin.bindings]]
+name = "corners"
+ty = "&mut horizon_client::extras_hud::Corners"
+value = "&mut *corners"
+
+[[native.mixin]]
+helper = "src/mixins/key.rs"
+id = "key"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::input_key::Game<'_>::native_input_key"
+
+[[native.mixin.bindings]]
+name = "game"
+ty = "&mut crate::game::Game<'_>"
+value = "&mut *self"
+
+[[native.mixin.bindings]]
+name = "key"
+ty = "&str"
+value = "key"
+
+[[native.mixin.bindings]]
+name = "action"
+ty = "mod_api::KeyAction"
+value = "action"
+
+[[native.mixin]]
+helper = "src/mixins/command.rs"
+id = "command"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::base::Game<'_>::native_command"
+
+[[native.mixin.bindings]]
+name = "game"
+ty = "&mut crate::game::Game<'_>"
+value = "&mut *self"
+
+[[native.mixin.bindings]]
+name = "command"
+ty = "&str"
+value = "command"
+
+[[native.mixin.bindings]]
+name = "ran"
+ty = "&mut bool"
+value = "&mut *ran"
+
+[[native.mixin]]
+helper = "src/mixins/movement.rs"
+id = "movement"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::movement_input::Game<'_>::native_movement_input"
+
+[[native.mixin.bindings]]
+name = "game"
+ty = "&crate::game::Game<'_>"
+value = "&*self"
+
+[[native.mixin.bindings]]
+name = "forward"
+ty = "&mut f32"
+value = "&mut *call.forward"
+
+[[native.mixin.bindings]]
+name = "strafe"
+ty = "&mut f32"
+value = "&mut *call.strafe"
+
+[[native.mixin.bindings]]
+name = "jump"
+ty = "&mut bool"
+value = "&mut *call.jump"
+
+[[native.mixin.bindings]]
+name = "sneak"
+ty = "&mut bool"
+value = "&mut *call.sneak"
+
+[[native.mixin]]
+helper = "src/mixins/menu_render.rs"
+id = "menu-render"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::base::Game<'_>::native_screen_render_post"
+
+[[native.mixin.bindings]]
+name = "game"
+ty = "&crate::game::Game<'_>"
+value = "&*self"
+
+[[native.mixin.bindings]]
+name = "batch"
+ty = "&mut horizon_client::hud::HudBatch"
+value = "&mut *draw"
+
+[[native.mixin.bindings]]
+name = "screen"
+ty = "&mod_api::ScreenView<'_>"
+value = "screen"
+
+[[native.mixin]]
+helper = "src/mixins/menu_click.rs"
+id = "menu-click"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::base::Game<'_>::native_screen_mouse_button_pressed_pre"
+
+[[native.mixin.bindings]]
+name = "game"
+ty = "&crate::game::Game<'_>"
+value = "&*self"
+
+[[native.mixin.bindings]]
+name = "screen"
+ty = "&mod_api::ScreenView<'_>"
+value = "screen"
+
+[[native.mixin.bindings]]
+name = "button"
+ty = "i32"
+value = "button"
+
+[[native.mixin.bindings]]
+name = "modifiers"
+ty = "u32"
+value = "modifiers"
+
+[[native.mixin.bindings]]
+name = "canceled"
+ty = "&mut bool"
+value = "&mut *canceled"
+
+[[native.mixin]]
+helper = "src/mixins/client_attack.rs"
+id = "client-attack"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::client_attack_target::Game<'_>::native_client_attack_target"
+
+[[native.mixin.bindings]]
+name = "game"
+ty = "&mut crate::game::Game<'_>"
+value = "&mut *self"
+
+[[native.mixin.bindings]]
+name = "targets"
+ty = "&mut Vec<mod_api::EntityRef>"
+value = "&mut *targets"
+
+[[native.mixin.bindings]]
+name = "_canceled"
+ty = "&mut bool"
+value = "&mut *canceled"
+
+[[native.module]]
+file = "crates/horizon-client/src/game.rs"
+id = "runtime"
+name = "kit_argusbot"
+source = "src/modules/runtime.rs"
+
+[[native.module]]
+file = "crates/horizon-client/src/game.rs"
+id = "game_side"
+name = "kit_argusbot_game"
+source = "src/modules/game_side.rs"
+
+[[native.module]]
+file = "crates/horizon-client/src/game/network/remote/mod.rs"
+id = "remote_attack"
+name = "kit_argusbot_remote"
+source = "src/modules/remote_attack.rs"

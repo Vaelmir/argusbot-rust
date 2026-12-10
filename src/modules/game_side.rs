@@ -1,4 +1,4 @@
-﻿// Game-side actions: AutoEat picks safe food from the hotbar, holds use, then stops.
+// Game-side actions: AutoEat picks safe food from the hotbar, holds use, then stops.
 use crate::game::kit_argusbot as m;
 
 fn harmful(item: &str) -> bool {
@@ -110,7 +110,7 @@ pub fn auto_eat_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
                 ),
             );
         }
-        if game.screen != crate::game::Screen::Playing {
+        if !m::screen_allows_bot(game) {
             if c.debug {
                 m::debug_log(c, &format!("EAT exit: screen food={food} sat={saturation:.2} hp={hp:.1} reason={}", eat_reason()));
             }
@@ -153,10 +153,14 @@ pub fn auto_eat_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
         }
         return;
     }
-    if game.screen != crate::game::Screen::Playing {
+    if !m::screen_allows_bot(game) {
         return;
     }
     if !m::started() || !c.enabled || !c.auto_eat {
+        return;
+    }
+    // Don't start eating while retreating (would freeze movement mid-retreat)
+    if crate::game::kit_argusbot_game::is_retreating() {
         return;
     }
     let eye = game.eye_position().unwrap_or([0.0; 3]);
@@ -169,9 +173,7 @@ pub fn auto_eat_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
         let dz = mob.position.z - eye[2];
         dx * dx + dy * dy + dz * dz <= 25.0
     });
-    if near_hostile && !(hp <= 8.0 || food <= 6) {
-        return;
-    }
+    let in_combat = near_hostile && !(hp <= 8.0 || food <= 6);
     if cooldown > 0 {
         m::set_eat_state(cooldown - 1, false, 0, false);
         return;
@@ -186,11 +188,18 @@ pub fn auto_eat_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
     let missing = (20 - food).max(1);
     let mut hotbar_food: Option<(usize, i32, f32)> = None;
     let mut hotbar_score = f64::INFINITY;
+    let mut hotbar_golden: Option<usize> = None;
     for slot in 0..9 {
         let Some(stack) = game.inventory.get(slot).and_then(|s| s.as_ref()) else {
             continue;
         };
-        if harmful(&stack.item) || m::is_golden_apple(&stack.item) {
+        if m::is_golden_apple(&stack.item) {
+            if hotbar_golden.is_none() {
+                hotbar_golden = Some(slot);
+            }
+            continue;
+        }
+        if harmful(&stack.item) {
             continue;
         }
         if let Some((n, sat)) = food_pair(game, stack) {
@@ -214,8 +223,8 @@ pub fn auto_eat_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
     let selected_golden = game.held().is_some_and(|s| m::is_golden_apple(&s.item));
     let golden_stop = food >= 20 && saturation >= 15.5;
     let golden_start = (food <= c.eat_below || saturation <= 6.0 || hp <= 14.0) && !golden_stop;
-    let prefer_hotbar = hp >= 16.0 && food <= c.eat_below && has_hotbar_food;
-    let offhand_ok = hp < 16.0 || saturation <= 6.0 || !has_hotbar_food || food > c.eat_below;
+    let prefer_hotbar = !in_combat && hp >= 16.0 && food <= c.eat_below && has_hotbar_food;
+    let offhand_ok = hp < 16.0 || saturation <= 6.0 || !has_hotbar_food || food > c.eat_below || in_combat;
     let reason: u8 = if food <= c.eat_below {
         1
     } else if saturation <= 6.0 {
@@ -283,8 +292,51 @@ pub fn auto_eat_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
             }
             return;
         }
+        if let Some(slot) = hotbar_golden {
+            let previous = game.selected;
+            if previous != slot {
+                game.selected = slot;
+                crate::game::remote::kit_argusbot_remote::sync_carried(game);
+            }
+            if let Some(hand) = start_eating(game) {
+                let off = hand == Hand::Off;
+                if off {
+                    *EAT_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                } else {
+                    *EAT_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((previous, slot));
+                }
+                let eaten = if off {
+                    game.offhand.as_ref().map(|s| s.item.to_string()).unwrap_or_default()
+                } else {
+                    game.held().map(|s| s.item.to_string()).unwrap_or_default()
+                };
+                game.right = true;
+                *EAT_GOLDEN.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                *EAT_REASON.lock().unwrap_or_else(|e| e.into_inner()) = reason;
+                m::set_eat_state(0, true, 0, off);
+                if c.debug {
+                    m::debug_log(
+                        c,
+                        &format!(
+                            "EAT start main={eaten} food={food} sat={saturation:.2} hp={hp:.1} reason={}",
+                            eat_reason()
+                        ),
+                    );
+                }
+                if c.debug || c.notify {
+                    game.native_chat(&format!("AutoEat{}: {eaten}", if off { " offhand" } else { "" }));
+                }
+            } else if game.selected == slot {
+                game.selected = previous;
+                crate::game::remote::kit_argusbot_remote::sync_carried(game);
+                *EAT_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            return;
+        }
     }
-    if food >= 20 || food > c.eat_below {
+    if in_combat {
+        return;
+    }    if food >= 20 || food > c.eat_below {
         return;
     }
     let offhand_food = game.offhand.as_ref().and_then(|s| {
@@ -369,21 +421,24 @@ static EAT_REASON: Mutex<u8> = Mutex::new(0);
 
 static FIGHT_COOLDOWN: Mutex<i32> = Mutex::new(0);
 static FIGHT_TARGET: Mutex<Option<u32>> = Mutex::new(None);
+static FIGHT_MISS: Mutex<i32> = Mutex::new(0);
 static FIGHT_CLEAR: Mutex<i32> = Mutex::new(0);
 static FIGHT_RETREAT: Mutex<bool> = Mutex::new(false);
+
+pub fn is_retreating() -> bool {
+    *FIGHT_RETREAT.lock().unwrap_or_else(|e| e.into_inner())
+}
 static SWEEP_BACKOFF: Mutex<i32> = Mutex::new(0);
 static FIGHT_TARGET_AGE: Mutex<(u32, i32)> = Mutex::new((0, 0));
-static FIGHT_LAST_HP: Mutex<Option<f32>> = Mutex::new(None);
-static KNOCKBACK_HOLD: Mutex<i32> = Mutex::new(0);
-static KNOCKBACK_COOLDOWN: Mutex<i32> = Mutex::new(0);
+
 
 static HAZARD_COOLDOWN: Mutex<i32> = Mutex::new(0);
 static SKY_STATE: Mutex<(i32, i32, i32)> = Mutex::new((0, 0, 0));
 static SELL_COOLDOWN: Mutex<i32> = Mutex::new(0);
+static SELL_LAST: Mutex<i32> = Mutex::new(0);
 static FARM_CLEAR: Mutex<i32> = Mutex::new(0);
 static WARDEN_STATE: Mutex<(i32, i32, i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0, 0, 0));
 static WARDEN_ARRIVAL: Mutex<(i32, bool)> = Mutex::new((0, false));
-static WARDEN_POS: Mutex<(f64, f64, i32)> = Mutex::new((0.0, 0.0, 0));
 static WARDEN_BACK_COOLDOWN: Mutex<i32> = Mutex::new(0);
 
 fn is_target_ore(name: &str) -> bool {
@@ -447,7 +502,7 @@ fn aim_at_smooth(game: &mut crate::game::Game<'_>, target: [f64; 3], step: f32) 
         + (target[1] - eye[1]).powi(2)
         + (target[2] - eye[2]).powi(2))
     .sqrt();
-    let spread = if distance <= 3.0 { 0.05 } else { 0.18 };
+    let spread = if distance <= 3.2 { 0.02 } else { 0.14 };
     let tx = target[0] + jitter(spread);
     let ty = target[1] + jitter(spread * 0.67);
     let tz = target[2] + jitter(spread);
@@ -462,17 +517,17 @@ fn aim_at_smooth(game: &mut crate::game::Game<'_>, target: [f64; 3], step: f32) 
     let dpitch = pitch - game.pitch;
     let j1 = (m::rng_next() % 1000) as f32 / 1000.0;
     let j2 = (m::rng_next() % 1000) as f32 / 1000.0;
-    let step_yaw = step * (0.35 + j1 * 0.60);
-    let step_pitch = step * (0.30 + j2 * 0.55);
+    let step_yaw = step * (0.55 + j1 * 0.40);
+    let step_pitch = step * (0.50 + j2 * 0.45);
     let step_dyaw = if dyaw.abs() > step_yaw {
         dyaw.signum() * step_yaw
     } else {
-        dyaw * (0.55 + j1 * 0.35)
+        dyaw * (0.80 + j1 * 0.20)
     };
     let next_pitch = if dpitch.abs() > step_pitch {
         game.pitch + dpitch.signum() * step_pitch
     } else {
-        game.pitch + dpitch * (0.50 + j2 * 0.35)
+        game.pitch + dpitch * (0.75 + j2 * 0.25)
     };
     game.yaw += step_dyaw;
     game.pitch = next_pitch.clamp(-90.0, 90.0);
@@ -480,7 +535,7 @@ fn aim_at_smooth(game: &mut crate::game::Game<'_>, target: [f64; 3], step: f32) 
 }
 
 fn aim_assist_tick(game: &mut crate::game::Game<'_>) {
-    if game.screen != crate::game::Screen::Playing {
+    if !m::screen_allows_bot(game) {
         return;
     }
     if !game
@@ -642,9 +697,170 @@ fn send_attack(
     ok
 }
 fn neutral(id: &str) -> bool {
-    id.ends_with("enderman") || id.ends_with("piglin")
+    id.ends_with("piglin") || id.ends_with("vex")
 }
 
+fn is_ranged_skeleton(id: &str) -> bool {
+    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    matches!(name, "skeleton" | "stray" | "bogged" | "parched")
+}
+
+fn enchant_level(stack: &horizon_client::items::ItemStack, needle: &str) -> i32 {
+    stack
+        .enchantments()
+        .iter()
+        .find(|(id, _)| id.as_ref().to_ascii_lowercase().contains(needle))
+        .map_or(0, |(_, l)| *l as i32)
+}
+
+fn is_undead(id: &str) -> bool {
+    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    matches!(
+        name,
+        "zombie"
+            | "husk"
+            | "drowned"
+            | "zombie_villager"
+            | "zombified_piglin"
+            | "zoglin"
+            | "wither_skeleton"
+            | "skeleton"
+            | "stray"
+            | "bogged"
+            | "parched"
+            | "phantom"
+            | "wither"
+            | "giant"
+            | "zombie_horse"
+            | "skeleton_horse"
+            | "camel_husk"
+    )
+}
+
+fn sword_tier(item: &str) -> i32 {
+    let name = item.strip_prefix("minecraft:").unwrap_or(item);
+    if name.contains("netherite") {
+        5
+    } else if name.contains("diamond") {
+        4
+    } else if name.contains("iron") {
+        3
+    } else if name.contains("stone") {
+        2
+    } else if name.contains("golden") {
+        1
+    } else {
+        0
+    }
+}
+
+fn sword_score(stack: &horizon_client::items::ItemStack, needle: &str) -> i32 {
+    if !stack.item.ends_with("_sword") {
+        return -1;
+    }
+    let ench = enchant_level(stack, needle);
+    if ench == 0 {
+        return -1;
+    }
+    ench * 100 + sword_tier(&stack.item)
+}
+
+fn find_sword_with(game: &crate::game::Game<'_>, needle: &str) -> Option<usize> {
+    game.inventory
+        .iter()
+        .enumerate()
+        .take(9)
+        .filter_map(|(i, slot)| {
+            let stack = slot.as_ref()?;
+            let score = sword_score(stack, needle);
+            (score > 0).then_some((i, score))
+        })
+        .max_by_key(|&(_, s)| s)
+        .map(|(i, _)| i)
+}
+
+fn equip_sword_for(game: &mut crate::game::Game<'_>, kind_id: &str, c: &m::Config) {
+    let want = if is_undead(kind_id) { "smite" } else { "sharpness" };
+    let held_is_sword = game.held().is_some_and(|s| s.item.ends_with("_sword"));
+    let held_score = game.held().map_or(-1, |s| sword_score(s, want));
+    if let Some(slot) = find_sword_with(game, want) {
+        let new_score = game
+            .inventory
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .map_or(-1, |s| sword_score(s, want));
+        if game.selected != slot && new_score > held_score {
+            game.selected = slot;
+            crate::game::remote::kit_argusbot_remote::sync_carried(game);
+            m::debug_log(c, &format!("FIGHT sword -> {want} for {kind_id}"));
+        }
+    } else if !held_is_sword {
+        if let Some(slot) = game.inventory.iter().enumerate().take(9).find_map(|(i, s)| {
+            s.as_ref()
+                .is_some_and(|st| st.item.ends_with("_sword"))
+                .then_some(i)
+        }) {
+            if game.selected != slot {
+                game.selected = slot;
+                crate::game::remote::kit_argusbot_remote::sync_carried(game);
+            }
+        }
+    }
+}
+
+
+fn fight_advance(game: &mut crate::game::Game<'_>) {
+    let Some(p) = game.player.as_ref() else {
+        m::clear_move();
+        return;
+    };
+    let yaw = f64::from(game.yaw).to_radians();
+    let (fx, fz) = (-yaw.sin(), yaw.cos());
+    let bx = p.position.x.floor() as i32;
+    let bz = p.position.z.floor() as i32;
+    let feet_y = (p.position.y + 0.25).floor() as i32;
+
+    // If already in water, jump to escape
+    let cur_feet = game.res.facts().get(game.world.block(bx, feet_y, bz));
+    if cur_feet.fluid_level > 0 {
+        m::set_move(1.0, 0.0, true, false);
+        return;
+    }
+
+    // Path ahead
+    let tx = (p.position.x + fx * 1.5).floor() as i32;
+    let tz = (p.position.z + fz * 1.5).floor() as i32;
+    let ground = game.res.facts().get(game.world.block(tx, feet_y - 1, tz));
+    let ahead_feet = game.res.facts().get(game.world.block(tx, feet_y, tz));
+    let ahead_head = game.res.facts().get(game.world.block(tx, feet_y + 1, tz));
+    let supported = ground.full_collision
+        || ground.name.ends_with("_slab")
+        || ground.name.ends_with("_stairs")
+        || ground.name.as_ref() == "minecraft:farmland"
+        || ground.name.as_ref() == "minecraft:dirt_path";
+
+    // Hazard/fluid ahead: jump through instead of stopping
+    if ahead_feet.fluid_level > 0 || hazard_name(&ground.name) || hazard_name(&ahead_feet.name) {
+        m::set_move(1.0, 0.0, true, false);
+        return;
+    }
+    // Gap: only jump if ground exists 2 blocks ahead (1-block gap)
+    if !supported {
+        let tx2 = (p.position.x + fx * 2.5).floor() as i32;
+        let tz2 = (p.position.z + fz * 2.5).floor() as i32;
+        let ground2 = game.res.facts().get(game.world.block(tx2, feet_y - 1, tz2));
+        if ground2.full_collision && ground2.fluid_level == 0 && !hazard_name(&ground2.name) {
+            m::set_move(1.0, 0.0, true, false);
+        } else {
+            // No ground 2 ahead: try strafing around the gap
+            m::set_move(1.0, 0.5, true, false);
+        }
+        return;
+    }
+    // 1-block step up: jump
+    let jump = ahead_feet.full_collision && !ahead_head.full_collision;
+    m::set_move(1.0, 0.0, jump, false);
+}
 
 fn set_sprint(game: &mut crate::game::Game<'_>, on: bool) {
     use horizon_client::held::Source;
@@ -653,17 +869,15 @@ fn set_sprint(game: &mut crate::game::Game<'_>, on: bool) {
         if !game.keys.held_by(&KeyCode::ControlLeft, Source::Agent) {
             game.keys.press(KeyCode::ControlLeft, Source::Agent);
         }
-        if !game.keys.held_by(&KeyCode::KeyW, Source::Agent) {
-            game.keys.press(KeyCode::KeyW, Source::Agent);
-        }
         if let Some(p) = game.player.as_mut() {
             if !p.sprinting {
                 let _ = p.set_sprinting(true);
             }
         }
     } else {
-        game.keys.release(&KeyCode::ControlLeft, Source::Agent);
-        game.keys.release(&KeyCode::KeyW, Source::Agent);
+        if game.keys.held_by(&KeyCode::ControlLeft, Source::Agent) {
+            game.keys.release(&KeyCode::ControlLeft, Source::Agent);
+        }
         if let Some(p) = game.player.as_mut() {
             if p.sprinting {
                 let _ = p.set_sprinting(false);
@@ -678,8 +892,9 @@ fn reset_sprint(game: &mut crate::game::Game<'_>) {
     use horizon_client::held::Source;
     use winit::keyboard::KeyCode;
     *SPRINT_ON.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    game.keys.release(&KeyCode::ControlLeft, Source::Agent);
-    game.keys.release(&KeyCode::KeyW, Source::Agent);
+    if game.keys.held_by(&KeyCode::ControlLeft, Source::Agent) {
+        game.keys.release(&KeyCode::ControlLeft, Source::Agent);
+    }
     if let Some(p) = game.player.as_mut() {
         if p.sprinting {
             let _ = p.set_sprinting(false);
@@ -707,6 +922,37 @@ fn hazard_name(name: &str) -> bool {
         || name.contains("cactus")
         || name.contains("powder_snow")
         || name.contains("sweet_berry_bush")
+}
+
+fn protected_block(name: &str) -> bool {
+    name.contains("chest")
+        || name.contains("furnace")
+        || name.contains("hopper")
+        || name.contains("dispenser")
+        || name.contains("dropper")
+        || name.contains("barrel")
+        || name.contains("shulker_box")
+        || name.contains("ender_chest")
+        || name.contains("trapped_chest")
+        || name.contains("brewing_stand")
+        || name.contains("beacon")
+        || name.contains("anvil")
+        || name.contains("enchanting_table")
+        || name.contains("bed")
+        || name.contains("tnt")
+        || name.contains("spawner")
+        || name.contains("obsidian")
+        || name.contains("bedrock")
+        || name.contains("barrier")
+        || name.contains("command_block")
+        || name.contains("structure_block")
+        || name.contains("jigsaw")
+        || name.contains("end_portal")
+        || name.contains("end_portal_frame")
+        || name.contains("nether_portal")
+        || name.contains("end_gateway")
+        || name.contains("light_block")
+        || name.contains("reinforced_deepslate")
 }
 
 fn safe_stand(game: &crate::game::Game<'_>, pos: [f64; 3]) -> bool {
@@ -771,6 +1017,29 @@ fn yaw_axes(yaw: f32) -> ([f64; 2], [f64; 2]) {
     (forward, left)
 }
 
+fn strafe_safe(game: &crate::game::Game<'_>, strafe: f32, jump: bool) {
+    let (_, left) = yaw_axes(game.yaw);
+    let try_side = |s: f64| -> bool {
+        game.player.as_ref().is_some_and(|p| {
+            let side = [
+                p.position.x + left[0] * s * 1.2,
+                p.position.y,
+                p.position.z + left[1] * s * 1.2,
+            ];
+            safe_stand(game, side)
+        })
+    };
+    let sgn = f64::from(strafe.signum());
+    let chosen = if try_side(sgn) {
+        sgn
+    } else if try_side(-sgn) {
+        -sgn
+    } else {
+        0.0
+    };
+    m::set_move(0.0, chosen as f32, jump, false);
+}
+
 fn fight(game: &mut crate::game::Game<'_>, warden_only: bool, c: &m::Config) {
     game.left = false;
     let Some(eye) = game.eye_position() else {
@@ -778,35 +1047,9 @@ fn fight(game: &mut crate::game::Game<'_>, warden_only: bool, c: &m::Config) {
         return;
     };
 
-    let hp_now = game
-        .player
-        .as_ref()
-        .map_or(20.0, |p| p.health.health());
-    let holding = {
-        let mut hold = KNOCKBACK_HOLD.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cd = KNOCKBACK_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
-        if *cd > 0 {
-            *cd -= 1;
-        }
-        let mut last = FIGHT_LAST_HP.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = *last {
-            if hp_now + 1.2 < prev && *hold == 0 && *cd == 0 {
-                *hold = 6;
-                *cd = 30;
-                m::debug_log(c, "KNOCKBACK hold");
-            }
-        }
-        *last = Some(hp_now);
-        if *hold > 0 {
-            *hold -= 1;
-            true
-        } else {
-            false
-        }
-    };
     let held_id = *FIGHT_TARGET.lock().unwrap_or_else(|e| e.into_inner());
-    let mut best: Option<(usize, u32, [f64; 3], f64, bool)> = None;
-    let mut held: Option<(usize, u32, [f64; 3], f64, bool)> = None;
+    let mut best: Option<(usize, u32, [f64; 3], f64, bool, bool)> = None;
+    let mut held: Option<(usize, u32, [f64; 3], f64, bool, bool)> = None;
     for (index, mob) in game.mobs.iter().enumerate() {
         if !mob.alive()
             || mob.kind.category != "monster"
@@ -816,43 +1059,58 @@ fn fight(game: &mut crate::game::Game<'_>, warden_only: bool, c: &m::Config) {
             continue;
         }
         let centre = mob.bounds().center();
-        let target = [centre.x, centre.y, centre.z];
+        let center_pt = [centre.x, centre.y, centre.z];
+        let upper_y = mob.position.y + (centre.y - mob.position.y) * 1.6;
+        let upper_pt = [centre.x, upper_y, centre.z];
+        let target = if !los_blocked(game, eye, center_pt) {
+            center_pt
+        } else if !los_blocked(game, eye, upper_pt) {
+            upper_pt
+        } else {
+            continue;
+        };
         let d = ((target[0] - eye[0]).powi(2)
             + (target[1] - eye[1]).powi(2)
             + (target[2] - eye[2]).powi(2))
         .sqrt();
+        if d > 32.0 {
+            continue;
+        }
         let creeper = mob.kind.id.contains("creeper");
-        let entry = (index, mob.id, target, d, creeper);
-        if held_id == Some(mob.id) && d <= 32.0 && !los_blocked(game, eye, target) {
+        let ranged = is_ranged_skeleton(&mob.kind.id);
+        let entry = (index, mob.id, target, d, creeper, ranged);
+        if held_id == Some(mob.id) {
             held = Some(entry);
         }
-        if d <= 32.0 && !los_blocked(game, eye, target) && best.is_none_or(|(_, _, _, bd, _)| d < bd) {
+        if best.is_none_or(|(_, _, _, bd, _, _)| d < bd) {
             best = Some(entry);
         }
     }
-    let mut chosen = match (held, best) {
+    let chosen = match (held, best) {
         (Some(h), Some(b)) if h.3 <= b.3 + 2.0 => Some(h),
         (_, b) => b,
     };
-    let Some((index, target_id, target, dist, target_creeper)) = chosen else {
+    let Some((index, target_id, target, dist, target_creeper, target_ranged)) = chosen else {
         let mut clear = FIGHT_CLEAR.lock().unwrap_or_else(|e| e.into_inner());
         if *clear < 60 {
             *clear += 1;
             if *clear == 60 {
-                m::debug_log(c, "FIGHT area clear; holding");
+                m::debug_log(c, "FIGHT area clear");
             }
         }
         *FIGHT_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *FIGHT_TARGET_AGE.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
-        *FIGHT_LAST_HP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *KNOCKBACK_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *KNOCKBACK_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+
         set_sprint_logged(game, c, false);
         m::clear_move();
         return;
     };
     *FIGHT_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_id);
     *FIGHT_CLEAR.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    if c.smart_weapon {
+        let kind_id = game.mobs[index].kind.id.clone();
+        equip_sword_for(game, &kind_id, c);
+    }
     let target_age = {
         let mut age = FIGHT_TARGET_AGE.lock().unwrap_or_else(|e| e.into_inner());
         if age.0 == target_id {
@@ -862,7 +1120,7 @@ fn fight(game: &mut crate::game::Game<'_>, warden_only: bool, c: &m::Config) {
         }
         age.1
     };
-    aim_at_smooth(game, target, 15.0);
+    aim_at_smooth(game, target, 28.0);
     let (health, food) = game
         .player
         .as_ref()
@@ -919,7 +1177,11 @@ fn fight(game: &mut crate::game::Game<'_>, warden_only: bool, c: &m::Config) {
             let dx = mob.position.x - eye[0];
             let dy = mob.position.y + 1.0 - eye[1];
             let dz = mob.position.z - eye[2];
-            dx * dx + dy * dy + dz * dz <= 16.0
+            if dx * dx + dy * dy + dz * dz > 16.0 {
+                return false;
+            }
+            // Only count mobs actually visible (not behind walls)
+            !los_blocked(game, eye, [mob.position.x, mob.position.y + 1.0, mob.position.z])
         })
         .count();
     let sword = game
@@ -935,6 +1197,10 @@ fn fight(game: &mut crate::game::Game<'_>, warden_only: bool, c: &m::Config) {
         dx * dx + dy * dy + dz * dz <= 20.25
     });
     let group = nearby >= 2 && sword && !neutral_near && !target_creeper;
+    // Clear stale backoff when group mode drops
+    if !group {
+        *SWEEP_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    }
     let mut cooldown = FIGHT_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
     if *cooldown > 0 {
         *cooldown -= 1;
@@ -953,21 +1219,34 @@ fn fight(game: &mut crate::game::Game<'_>, warden_only: bool, c: &m::Config) {
         let by = (p.position.y + 0.25).floor() as i32;
         let bz = p.position.z.floor() as i32;
         let feet = game.res.facts().get(game.world.block(bx, by, bz));
+        let head = game.res.facts().get(game.world.block(bx, by + 1, bz));
         let above = game.res.facts().get(game.world.block(bx, by + 2, bz));
-        feet.fluid_level == 0 && !above.full_collision
+        feet.fluid_level == 0 && head.fluid_level == 0 && !head.full_collision && !above.full_collision
     });
-    if holding {
-        set_sprint_logged(game, c, false);
-        game.left = false;
-        game.right = false;
-        m::clear_move();
-    } else if target_creeper {
+    if target_creeper {
         set_sprint_logged(game, c, false);
         let plan = m::creeper_plan(dist, on_ground, sprinting, *cooldown, charge, using);
         if plan.forward == 0.0 {
-            m::clear_move();
+            if plan.strike {
+                m::clear_move();
+            } else {
+                strafe_safe(game, 0.5, false);
+            }
         } else {
-            m::set_move(plan.forward, 0.0, false, false);
+            // Creeper spacing: check ahead is safe before moving
+            let (fx, fz) = yaw_axes(game.yaw);
+            let ahead = game.player.as_ref().map(|p| {
+                [
+                    p.position.x + fx[0] * f64::from(plan.forward) * 1.2,
+                    p.position.y,
+                    p.position.z + fz[1] * f64::from(plan.forward) * 1.2,
+                ]
+            });
+            if ahead.is_some_and(|a| safe_stand(game, a)) {
+                m::set_move(plan.forward, 0.0, false, false);
+            } else {
+                m::clear_move();
+            }
         }
         strike = plan.strike;
     } else if group {
@@ -975,90 +1254,127 @@ fn fight(game: &mut crate::game::Game<'_>, warden_only: bool, c: &m::Config) {
         if *back > 0 {
             *back -= 1;
             set_sprint_logged(game, c, false);
-            m::set_move(-1.0, 1.0, false, false);
-        } else if dist > 2.8 {
+            // Sweep backoff: check behind is safe before backing up
+            let behind = game.player.as_ref().map(|p| {
+                let (fx, fz) = yaw_axes(game.yaw);
+                [
+                    p.position.x - fx[0] * 1.2,
+                    p.position.y,
+                    p.position.z - fz[1] * 1.2,
+                ]
+            });
+            if behind.is_some_and(|b| safe_stand(game, b)) {
+                m::set_move(-1.0, 1.0, false, false);
+            } else {
+                m::clear_move();
+            }
+        } else if dist > 2.55 {
             if !using && food > 6 {
                 set_sprint_logged(game, c, true);
-                m::set_move(1.0, 0.0, false, false);
+                fight_advance(game);
             } else {
                 set_sprint_logged(game, c, false);
-                m::clear_move();
+                strafe_safe(game, 0.5, false);
             }
         } else if !on_ground {
             set_sprint_logged(game, c, false);
             if dist > 1.8 {
-                m::set_move(1.0, 0.0, false, false);
+                fight_advance(game);
             } else {
                 m::clear_move();
             }
         } else {
             set_sprint_logged(game, c, false);
-            m::clear_move();
-            if on_ground && !sprinting && *cooldown == 0 && charge >= 0.98 && !using
-                && facing_target(game, target, 8.0) && !los_blocked(game, eye, target)
-            {
+            let ready = !sprinting && *cooldown == 0 && charge >= 0.98 && !using;
+            if ready && facing_target(game, target, 14.0) {
+                m::clear_move();
                 strike = true;
+            } else {
+                strafe_safe(game, 0.5, false);
             }
         }
     } else if !on_ground {
-        let crit_window =
-            falling && !sprinting && !using && dist <= 3.1 && charge >= 0.98 && *cooldown == 0;
+        let crit_window = falling
+            && !sprinting
+            && !using
+            && dist <= 2.75
+            && charge >= 0.98
+            && *cooldown == 0
+            && facing_target(game, target, 14.0);
         if crit_window {
             set_sprint_logged(game, c, false);
-            if dist > 2.4 {
-                m::set_move(1.0, 0.0, false, false);
+            if dist > 2.25 {
+                fight_advance(game);
             } else if dist < 1.2 {
                 m::set_move(-1.0, 0.0, false, false);
             } else {
                 m::clear_move();
             }
             strike = true;
-        } else if dist > 3.5 {
+        } else if dist > 3.2 {
             if food > 6 {
                 set_sprint_logged(game, c, true);
             } else {
                 set_sprint_logged(game, c, false);
             }
-            m::set_move(1.0, 0.0, false, false);
+            fight_advance(game);
         } else {
             set_sprint_logged(game, c, false);
-            if dist > 2.4 {
-                m::set_move(1.0, 0.0, false, false);
+            if dist > 2.25 {
+                fight_advance(game);
             } else if dist < 1.2 {
                 m::set_move(-1.0, 0.0, false, false);
             } else {
                 m::clear_move();
             }
         }
-    } else if dist > 2.6 {
+    } else if dist > if target_ranged { 2.25 } else { 2.45 } {
         if !using && food > 6 {
             set_sprint_logged(game, c, true);
-            m::set_move(1.0, 0.0, false, false);
+            fight_advance(game);
         } else {
             set_sprint_logged(game, c, false);
-            m::clear_move();
+            strafe_safe(game, 0.5, false);
+        }
+        if dist <= 2.55
+            && !sprinting
+            && *cooldown == 0
+            && charge >= 0.98
+            && !using
+            && facing_target(game, target, 14.0)
+        {
+            strike = true;
         }
     } else {
         set_sprint_logged(game, c, false);
         let ready = !sprinting && *cooldown == 0 && charge >= 0.98 && !using;
-        if can_jump_crit && target_age >= 4 && facing_target(game, target, 25.0) {
-            m::set_move(0.0, 0.0, ready, false);
-        } else {
+        if !target_ranged && can_jump_crit && dist <= 2.25 && target_age >= 4 && facing_target(game, target, 25.0) {
+            strafe_safe(game, 0.5, ready);
+        } else if ready && facing_target(game, target, 14.0) {
             m::clear_move();
-            if ready
-                && facing_target(game, target, 8.0)
-                && !los_blocked(game, eye, target)
-            {
-                strike = true;
-            }
+            strike = true;
+        } else {
+            strafe_safe(game, 0.5, false);
         }
-    }
-    if strike && target_age >= 2 && send_attack(game, index, c, group, neutral_near, *cooldown) {
-        m::note_attack();
-        m::note_interaction();
-        *cooldown = m::jitter(12, 2);
-        if group {
-            *SWEEP_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()) = 8;
+    }    if strike && target_age >= 1 {
+        if send_attack(game, index, c, group, neutral_near, *cooldown) {
+            m::note_attack();
+            m::note_interaction();
+            *cooldown = m::jitter(12, 2);
+            *FIGHT_MISS.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            if group {
+                *SWEEP_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()) = 8;
+            }
+        } else {
+            // Attack rejected (mob blocked or out of reach): count misses
+            let mut miss = FIGHT_MISS.lock().unwrap_or_else(|e| e.into_inner());
+            *miss += 1;
+            if *miss >= 3 {
+                // Target likely blocked by another mob: clear to re-select
+        *FIGHT_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *FIGHT_TARGET_AGE.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+                *miss = 0;
+            }
         }
     }
 }
@@ -1109,15 +1425,12 @@ pub fn reset_state(game: &mut crate::game::Game<'_>) {
     *SWEEP_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     *FIGHT_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *FIGHT_TARGET_AGE.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
-        *FIGHT_LAST_HP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *KNOCKBACK_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *KNOCKBACK_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+
     *FIGHT_CLEAR.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     *FIGHT_RETREAT.lock().unwrap_or_else(|e| e.into_inner()) = false;
     *WARDEN_STATE.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, 0, 0, 0);
     *GOURD_LANE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *WARDEN_ARRIVAL.lock().unwrap_or_else(|e| e.into_inner()) = (0, false);
-    *WARDEN_POS.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0, 0);
             *WARDEN_BACK_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     *IDLE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = (0, false, 0.0);
     *LAST_TASK.lock().unwrap_or_else(|e| e.into_inner()) = "";
@@ -1153,8 +1466,8 @@ fn note_task(game: &mut crate::game::Game<'_>, c: &m::Config, task: &'static str
 
 pub fn bot_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
     update_environment(game);
-    if m::take_menu_close() && game.native_mod_screen() == Some(m::ID) {
-        game.native_mod_screen_close(m::ID);
+    if m::take_menu_close() && game.mod_screen() == Some(m::ID) {
+        game.mod_screen_close(m::ID);
     }
     if !c.enabled && m::started() {
         m::set_started(false);
@@ -1165,9 +1478,17 @@ pub fn bot_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
         .player
         .as_ref()
         .is_some_and(|p| !p.health.dead_or_dying());
+    if m::started() && !alive {
+        m::set_started(false);
+        m::set_task("idle");
+        m::set_home_mode(false);
+        reset_state(game);
+        *BOT_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        return;
+    }
     let control = m::started()
         && c.enabled
-        && game.screen == crate::game::Screen::Playing
+        && m::screen_allows_bot(game)
         && alive;
     if !control {
         if m::started() && c.enabled && alive {
@@ -1213,17 +1534,13 @@ pub fn bot_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
         if let Ok(mut w) = WARDEN_STATE.lock() {
             *w = (0, 0, 0, 0, 0, 0);
         }
-        *WARDEN_ARRIVAL.lock().unwrap_or_else(|e| e.into_inner()) = (0, false);
-        *WARDEN_POS.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0, 0);
     }
     if task != "fight" {
         *FIGHT_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         *SWEEP_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         *FIGHT_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *FIGHT_TARGET_AGE.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
-        *FIGHT_LAST_HP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *KNOCKBACK_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *KNOCKBACK_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+
         *FIGHT_CLEAR.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         *FIGHT_RETREAT.lock().unwrap_or_else(|e| e.into_inner()) = false;
         reset_sprint(game);
@@ -1232,9 +1549,7 @@ pub fn bot_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
         *GOURD_LANE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     if task != "spruce" {
-        *m::SPRUCE_PAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        reset_spruce_state();
     }
     m::set_task(task);
     note_task(game, c, task);
@@ -1245,7 +1560,7 @@ pub fn bot_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
         "farm" => farm(game, c),
         "mine_survival" => mine_survival(game),
         "idle_mode" => idle_wander(game),
-        "spruce" => spruce_farm_tick(game, c),
+        "spruce" => spruce_farm_tick(game),
         _ => {
             game.left = false;
             m::clear_move();
@@ -1345,7 +1660,7 @@ fn nearest_lane_block(game: &crate::game::Game<'_>, eye: [f64; 3], max: f64) -> 
             for dz in -8..=8 {
                 let (x, y, z) = (bx + dx, by + dy, bz + dz);
                 let name = &game.res.facts().get(game.world.block(x, y, z)).name;
-                if !is_lane_name(name) {
+                if !is_gourd_name(name) {
                     continue;
                 }
                 let c = [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5];
@@ -1476,35 +1791,6 @@ fn pick_gourd_lane(
     best.map(|(lane, _)| lane)
 }
 
-fn nearest_lane_behind(
-    game: &crate::game::Game<'_>,
-    feet: [f64; 3],
-    fx: f32,
-    fz: f32,
-    max: f64,
-) -> bool {
-    let bx = feet[0].floor() as i32;
-    let by = (feet[1] + 0.25).floor() as i32;
-    let bz = feet[2].floor() as i32;
-    for dy in -2..=2 {
-        for dx in -6..=6 {
-            for dz in -6..=6 {
-                let (x, y, z) = (bx + dx, by + dy, bz + dz);
-                let name = &game.res.facts().get(game.world.block(x, y, z)).name;
-                if !is_lane_name(name) {
-                    continue;
-                }
-                let rx = x as f64 + 0.5 - feet[0];
-                let rz = z as f64 + 0.5 - feet[2];
-                if rx * f64::from(fx) + rz * f64::from(fz) < -0.5 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 fn aim_gourd_ahead(
     game: &mut crate::game::Game<'_>,
     eye: [f64; 3],
@@ -1518,7 +1804,7 @@ fn aim_gourd_ahead(
     let by = (feet[1] + 0.25).floor() as i32;
     let bz = feet[2].floor() as i32;
     let left = [fz as f64, -fx as f64];
-    for k in 0..=3 {
+    for k in 0..=7 {
         for col in [0i8, if !opp_wall { -wall_side } else { 0 }] {
             let x = (bx as f64 + 0.5 + fx as f64 * k as f64 + left[0] * f64::from(col)).floor() as i32;
             let z = (bz as f64 + 0.5 + fz as f64 * k as f64 + left[1] * f64::from(col)).floor() as i32;
@@ -1552,13 +1838,13 @@ fn has_farm_ahead(
     let bx = feet[0].floor() as i32;
     let bz = feet[2].floor() as i32;
     let left = [fz as f64, -fx as f64];
-    for k in 1..=4 {
+    for k in 1..=8 {
         for col in -2i8..=2i8 {
             for y in [by - 1, by, by + 1] {
                 let nx = (bx as f64 + 0.5 + fx as f64 * k as f64 + left[0] * f64::from(col)).floor() as i32;
                 let nz = (bz as f64 + 0.5 + fz as f64 * k as f64 + left[1] * f64::from(col)).floor() as i32;
                 let name = &game.res.facts().get(game.world.block(nx, y, nz)).name;
-                if is_lane_name(name) {
+                if is_gourd_name(name) {
                     return true;
                 }
             }
@@ -1593,6 +1879,39 @@ fn gourd_lane_tick(game: &mut crate::game::Game<'_>, c: &m::Config) -> bool {
     let mut lane_opt = GOURD_LANE.lock().unwrap_or_else(|e| e.into_inner());
     if lane_opt.is_none() {
         let Some(lane) = pick_gourd_lane(game, eye, feet, game.yaw) else {
+            // No lane in reach: walk toward the nearest crop to open a new lane
+            // instead of stopping.
+            let sx = feet[0].floor() as i32;
+            let sy = (feet[1] + 0.25).floor() as i32;
+            let sz = feet[2].floor() as i32;
+            let mut beacon: Option<(f64, f64)> = None;
+            let mut best = f64::INFINITY;
+            for dz in -16..=16 {
+                for dx in -16..=16 {
+                    for y in [sy - 1, sy, sy + 1] {
+                        let name = &game.res.facts().get(game.world.block(sx + dx, y, sz + dz)).name;
+                        if !is_gourd_name(name) {
+                            continue;
+                        }
+                        let cx = sx as f64 + dx as f64 + 0.5;
+                        let cz = sz as f64 + dz as f64 + 0.5;
+                        let d = ((cx - feet[0]).powi(2) + (cz - feet[2]).powi(2)).sqrt();
+                        if d > 1.5 && d < best {
+                            best = d;
+                            beacon = Some((cx, cz));
+                        }
+                    }
+                }
+            }
+            if let Some((cx, cz)) = beacon {
+                let desired = (-(cx - feet[0])).atan2(cz - feet[2]).to_degrees() as f32;
+                let dyaw = wrap_yaw(desired - game.yaw);
+                game.yaw += dyaw.clamp(-25.0, 25.0);
+                m::note_rotation(game.yaw, game.pitch);
+                m::set_move(1.0, 0.0, false, false);
+                *FARM_CLEAR.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                return true;
+            }
             return false;
         };
         *lane_opt = Some(lane);
@@ -1728,12 +2047,8 @@ fn gourd_lane_tick(game: &mut crate::game::Game<'_>, c: &m::Config) -> bool {
                 opp_wall,
             });
         } else {
+            // Lane done: drop it; the next tick seeks a new lane to walk to.
             *lane_opt = None;
-            let mut clear = FARM_CLEAR.lock().unwrap_or_else(|e| e.into_inner());
-            *clear = (*clear + 1).min(120);
-            if *clear >= 120 && c.has_home {
-                m::set_home_mode(true);
-            }
         }
         return true;
     }
@@ -1745,7 +2060,7 @@ fn gourd_lane_tick(game: &mut crate::game::Game<'_>, c: &m::Config) -> bool {
         yaw.cos() * pitch.cos(),
     ];
     let allow_break = match game.clip_ray_fluids(eye, dir, 4.2, false) {
-        None => true,
+        None => false,
         Some(hit) => {
             let f = game.res.facts().get(game.world.block(
                 hit.pos[0],
@@ -1753,31 +2068,14 @@ fn gourd_lane_tick(game: &mut crate::game::Game<'_>, c: &m::Config) -> bool {
                 hit.pos[2],
             ));
             let name: &str = f.name.as_ref();
-            if hit.pos[1] < by {
-                // Allow breaking on normal floor blocks (dirt, grass_block, etc.)
-                // but NOT on farmland, stems, slabs, walls, fences, trapdoors, or fluids
-                let is_fluid = f.fluid_level > 0;
-                let is_farmland = name == "minecraft:farmland";
-                let is_stem = matches!(
-                    name,
-                    "minecraft:pumpkin_stem" | "minecraft:melon_stem" | "minecraft:attached_pumpkin_stem" | "minecraft:attached_melon_stem"
-                );
-                let is_slab_or_wall_or_fence = name.ends_with("_slab")
-                    || name.ends_with("_stairs")
-                    || name.ends_with("_wall")
-                    || name.ends_with("_fence")
-                    || name.ends_with("_fence_gate")
-                    || name.ends_with("_trapdoor")
-                    || name.ends_with("_pane");
-                (!is_fluid && !is_farmland && !is_stem && !is_slab_or_wall_or_fence)
-            } else {
-                is_gourd_name(name)
-            }
+            // Only break gourds, never the floor
+            is_gourd_name(name)
         }
     };
     game.left = allow_break;
     if allow_break {
         m::note_interaction();
+        *FARM_CLEAR.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     }
     true
 }
@@ -1792,8 +2090,17 @@ fn auto_sell_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
             .filter(|s| s.as_ref().is_some_and(|st| st.count > 0))
             .count();
         if used >= 32 {
-            game.click_command("sellall");
-            *cd = 400;
+            let last = *SELL_LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last > 0 && used >= last as usize {
+                // Previous sell didn't reduce count: items aren't sellable
+                *cd = 1200;
+            } else {
+                game.click_command("sellall inventory");
+                *SELL_LAST.lock().unwrap_or_else(|e| e.into_inner()) = used as i32;
+                *cd = 400;
+            }
+        } else {
+            *SELL_LAST.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         }
     }
 }
@@ -1811,7 +2118,6 @@ fn is_spruce_wood(name: &str) -> bool {
     matches!(
         name,
         "minecraft:spruce_log" | "minecraft:stripped_spruce_log"
-            | "minecraft:spruce_leaves"
     )
 }
 
@@ -1830,24 +2136,37 @@ fn is_axe_name(name: &str) -> bool {
 fn find_axe(
     game: &crate::game::Game<'_>,
 ) -> Option<(i32, horizon_client::items::ItemStack)> {
+    let items = game.res.items();
+    let durable = |stack: &horizon_client::items::ItemStack| -> bool {
+        let max = items.get(&stack.item).map_or(0, |i| i.max_damage as i32);
+        if max <= 0 {
+            return true;
+        }
+        let remaining = max - stack.damage as i32;
+        remaining > max * 8 / 100
+    };
+    let mut fallback: Option<(i32, horizon_client::items::ItemStack)> = None;
     if let Some(stack) = game.held() {
         if is_axe_name(&stack.item) {
-            return Some((-1, stack.clone()));
+            if durable(stack) {
+                return Some((-1, stack.clone()));
+            }
+            fallback = Some((-1, stack.clone()));
         }
     }
-    if let Some(stack) = &game.offhand {
-        if is_axe_name(&stack.item) {
-            return Some((-2, stack.clone()));
-        }
-    }
-    for (i, slot) in game.inventory.iter().enumerate() {
+    for (i, slot) in game.inventory.iter().enumerate().take(9) {
         if let Some(stack) = slot {
             if is_axe_name(&stack.item) {
-                return Some((i as i32, stack.clone()));
+                if durable(stack) {
+                    return Some((i as i32, stack.clone()));
+                }
+                if fallback.is_none() {
+                    fallback = Some((i as i32, stack.clone()));
+                }
             }
         }
     }
-    None
+    fallback
 }
 
 fn find_sapling(
@@ -1858,7 +2177,12 @@ fn find_sapling(
             return Some((-2, stack.clone()));
         }
     }
-    for (i, slot) in game.inventory.iter().enumerate() {
+    if let Some(stack) = game.held() {
+        if is_spruce_sapling_name(&stack.item) {
+            return Some((-1, stack.clone()));
+        }
+    }
+    for (i, slot) in game.inventory.iter().enumerate().take(9) {
         if let Some(stack) = slot {
             if is_spruce_sapling_name(&stack.item) {
                 return Some((i as i32, stack.clone()));
@@ -1903,7 +2227,43 @@ fn pad_contains_dispenser_adjacent(
     false
 }
 
-fn spruce_farm_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
+fn spruce_aim_step(game: &mut crate::game::Game<'_>, eye: [f64; 3], target: [f64; 3]) {
+    let dx = target[0] - eye[0];
+    let dy = target[1] - eye[1];
+    let dz = target[2] - eye[2];
+    let horizontal = (dx * dx + dz * dz).sqrt();
+    if horizontal <= 1.0e-6 && dy.abs() <= 1.0e-6 {
+        return;
+    }
+    let tyaw = (-dx).atan2(dz).to_degrees() as f32;
+    let tpitch = (-dy).atan2(horizontal).to_degrees() as f32;
+    let dyaw = wrap_yaw(tyaw - game.yaw);
+    let turn_step = 25.0;
+    game.yaw += if dyaw.abs() > turn_step {
+        dyaw.signum() * turn_step
+    } else {
+        dyaw
+    };
+    let dpitch = tpitch - game.pitch;
+    game.pitch += if dpitch.abs() > turn_step {
+        dpitch.signum() * turn_step
+    } else {
+        dpitch
+    };
+    m::note_rotation(game.yaw, game.pitch);
+}
+
+fn spruce_look_dir(game: &crate::game::Game<'_>) -> [f64; 3] {
+    let fyaw = f64::from(game.yaw).to_radians();
+    let fpitch = f64::from(game.pitch).to_radians();
+    [
+        -fyaw.sin() * fpitch.cos(),
+        -fpitch.sin(),
+        fyaw.cos() * fpitch.cos(),
+    ]
+}
+
+fn spruce_farm_tick(game: &mut crate::game::Game<'_>) {
     game.left = false;
     game.right = false;
     m::clear_move();
@@ -1912,87 +2272,68 @@ fn spruce_farm_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
     let Some(eye) = game.eye_position() else {
         return;
     };
-    let Some(player) = game.player.as_ref() else {
-        return;
-    };
-    let feet = [player.position.x, player.position.y, player.position.z];
     let items = game.res.items();
 
-    // --- Timber 3 axe requirement ---
+    // --- Axe requirement ---
     let axe = find_axe(game);
     let Some((axe_slot, axe_stack)) = axe else {
-        game.native_chat("ArgusBot: Axe required for spruce farm.");
+        game.native_chat("ArgusBot: Axe required.");
         m::set_started(false);
+        m::set_task("idle");
         reset_state(game);
         return;
     };
-    // --- Durability auto-stop (20%) ---
+// --- Durability auto-stop (5-10%) ---
     let max_dmg = items
         .get(&axe_stack.item)
-        .map_or(0, |i| i.max_damage as i32);
+        .map_or(1561, |i| if i.max_damage > 0 { i.max_damage as i32 } else { 1561 });
     let dmg = axe_stack.damage as i32;
-    if max_dmg > 0 {
-        let remaining = max_dmg - dmg;
-        if remaining <= max_dmg * 20 / 100 {
-            game.native_chat("ArgusBot: Axe durability low (20%), stopping.");
-            m::set_started(false);
-            reset_state(game);
-            return;
-        }
-    }
-    // --- Stop if any player is hidden, admin, or nearby ---
-    for mob in game.mobs.iter() {
-        if !mob.alive() || mob.kind.category != "player" {
-            continue;
-        }
-        let dx = mob.position.x - eye[0];
-        let dy = mob.position.y + 1.0 - eye[1];
-        let dz = mob.position.z - eye[2];
-        if dx * dx + dy * dy + dz * dz <= 16.0 {
-            game.native_chat("ArgusBot: Player nearby, stopping spruce farm.");
-            m::set_started(false);
-            reset_state(game);
-            return;
-        }
+    let remaining = max_dmg - dmg;
+    if remaining <= max_dmg * 8 / 100 {
+        game.native_chat("ArgusBot: Axe durability low, stopping.");
+        m::set_started(false);
+        m::set_task("idle");
+        reset_state(game);
+        return;
     }
 
     // --- 2x2 pad anchoring (crosshair first, dispenser-adjacent always last) ---
     let mut pad = m::SPRUCE_PAD.lock().unwrap_or_else(|e| e.into_inner());
     if pad.is_none() {
-        let (yaw, pitch) = (game.yaw, game.pitch);
-        let dir: [f64; 3] = [
-            -(yaw.to_radians() as f64).sin() * (pitch.to_radians() as f64).cos(),
-            -(pitch.to_radians() as f64).sin(),
-            (yaw.to_radians() as f64).cos() * (pitch.to_radians() as f64).cos(),
-        ];
+        let dir = spruce_look_dir(game);
         if let Some(hit) = game.clip_ray_fluids(eye, dir, 4.5, false) {
             let hx = hit.pos[0];
             let hy = hit.pos[1];
             let hz = hit.pos[2];
             let hit_name = block_name(game, hx, hy, hz);
-            let mut ground_y = hy;
-            if is_soil_name(&hit_name) {
-                ground_y = hy;
-            } else if is_spruce_wood(&hit_name) {
-                ground_y = ground_below(game, hx, hy, hz);
+            let ground_y = if is_soil_name(&hit_name) {
+                hy
             } else {
-                ground_y = ground_below(game, hx, hy, hz);
-            }
+                ground_below(game, hx, hy, hz)
+            };
             let first = [hx, hz];
-            // Build candidate 2x2 around first ground block
-            let mut pad_cols: Vec<[i32; 2]> = Vec::new();
-            for dx in -1..=1 {
-                for dz in -1..=1 {
-                    let (x, z) = (first[0] + dx, first[1] + dz);
-                    if is_soil_name(&block_name(game, x, ground_y, z)) {
-                        pad_cols.push([x, z]);
+            // Find a contiguous 2x2 of soil containing `first`; prefer one with a dispenser
+            let soil = |x: i32, z: i32| is_soil_name(&block_name(game, x, ground_y, z));
+            let mut square: Option<[[i32; 2]; 4]> = None;
+            let mut fallback_square: Option<[[i32; 2]; 4]> = None;
+            for (ox, oz) in [(0, 0), (-1, 0), (0, -1), (-1, -1)] {
+                let x0 = first[0] + ox;
+                let z0 = first[1] + oz;
+                let cand = [[x0, z0], [x0 + 1, z0], [x0, z0 + 1], [x0 + 1, z0 + 1]];
+                if cand.iter().all(|p| soil(p[0], p[1])) {
+                    if fallback_square.is_none() {
+                        fallback_square = Some(cand);
+                    }
+                    if cand.iter().any(|p| pad_contains_dispenser_adjacent(game, p[0], p[1], ground_y)) {
+                        square = Some(cand);
+                        break;
                     }
                 }
             }
-            // Need a 2x2 containing first
-            let found_2x2 = pad_cols.iter().any(|p| p[0] == first[0] && p[1] == first[1])
-                && pad_cols.len() >= 4;
-            if found_2x2 {
+            if square.is_none() {
+                square = fallback_square;
+            }
+            if let Some(pad_cols) = square {
                 // Order: first at slot 0, dispenser-adjacent always last
                 let mut ordered: Vec<[i32; 2]> = vec![first];
                 let mut rest: Vec<[i32; 2]> = Vec::new();
@@ -2014,13 +2355,10 @@ fn spruce_farm_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
                         non_disp.push(*p);
                     }
                 }
-                let non_disp_len = non_disp.len();
                 ordered.extend(non_disp.into_iter().take(2));
                 if let Some(d) = disp {
                     ordered.push(d);
-                } else if non_disp_len > 2 {
-                    // non_disp was moved, but we know there are at least 3 elements;
-                    // use the first rest element that's not the dispenser
+                } else {
                     ordered.push(rest[2]);
                 }
                 while ordered.len() < 4 {
@@ -2035,6 +2373,8 @@ fn spruce_farm_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
                 *pad = Some(ordered_arr);
                 *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                 *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                *m::SPRUCE_GROUND_Y.lock().unwrap_or_else(|e| e.into_inner()) = ground_y;
+                *m::SPRUCE_WAIT_TICKS.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             }
         }
         drop(pad);
@@ -2042,74 +2382,69 @@ fn spruce_farm_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
     }
     drop(pad);
 
-    let slots = *m::SPRUCE_PAD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap();
+    let Some(slots) = *m::SPRUCE_PAD.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    let ground_y = *m::SPRUCE_GROUND_Y.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
 
-    let ground_y = ground_below(game, slots[0][0], 255, slots[0][1]);
-
-    // --- State machine ---
-    let mut slot = *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner());
-
-    // Chop phase: clear logs above pad
+    // Chop phase: clear logs above pad (prefer visible, lowest y, closest)
     let mut log_found = false;
-    let mut lowest_log: Option<[f64; 3]> = None;
-    for &[x, z] in &slots {
-        if x == 0 && z == 0 {
-            continue;
-        }
+    let mut best_log: Option<([f64; 3], f64)> = None;
+    let mut fallback_log: Option<([f64; 3], f64)> = None;
+    for &[x, z] in slots.iter() {
         for y in (ground_y + 1)..=(ground_y + 4) {
             let name = block_name(game, x, y, z);
-            if is_spruce_wood(&name) {
-                log_found = true;
-                let c = [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5];
-                if lowest_log.is_none_or(|l| c[1] < l[1]) {
-                    lowest_log = Some(c);
-                }
+            if !is_spruce_wood(&name) {
+                continue;
+            }
+            log_found = true;
+            let c = [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5];
+            let d = ((c[0] - eye[0]).powi(2)
+                + (c[1] - eye[1]).powi(2)
+                + (c[2] - eye[2]).powi(2))
+            .sqrt();
+            if fallback_log.is_none_or(|(_, bd)| d < bd) {
+                fallback_log = Some((c, d));
+            }
+            if d > 4.2 || !block_visible(game, eye, c, [x, y, z]) {
+                continue;
+            }
+            let better = match best_log {
+                None => true,
+                Some((bc, bd)) => c[1] < bc[1] || (c[1] == bc[1] && d < bd),
+            };
+            if better {
+                best_log = Some((c, d));
             }
         }
     }
 
-    if !log_found {
-        // All logs cleared — reset slot so replanting starts from slot 0
-        *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    }
-
     if log_found {
-        // Select axe
-        if axe_slot >= 0 {
+        if axe_slot >= 0 && game.selected != axe_slot as usize {
             game.selected = axe_slot as usize;
             crate::game::remote::kit_argusbot_remote::sync_carried(game);
         }
-        // Smoothly aim at lowest visible log
-        if let Some(log) = lowest_log {
-            if block_visible(game, eye, log, [log[0] as i32, log[1] as i32, log[2] as i32]) {
-                let (yaw, pitch) = (game.yaw, game.pitch);
-                let dyaw = wrap_yaw(log[0].atan2(log[2]).to_degrees() as f32 - yaw);
-                let turn_step = 25.0;
-                game.yaw += if dyaw.abs() > turn_step {
-                    dyaw.signum() * turn_step
+        if let Some(target) = best_log.map(|(c, _)| c).or_else(|| fallback_log.map(|(c, _)| c)) {
+            spruce_aim_step(game, eye, target);
+            let fdir = spruce_look_dir(game);
+            if let Some(hit) = game.clip_ray_fluids(eye, fdir, 4.2, false) {
+                let hname = block_name(game, hit.pos[0], hit.pos[1], hit.pos[2]);
+                if is_spruce_wood(&hname) || hname == "minecraft:spruce_leaves" {
+                    game.left = true;
+                    m::note_interaction();
+                }
+            } else if best_log.is_none() {
+                // Log out of reach: move closer instead of freezing
+                let dx = target[0] - eye[0];
+                let dz = target[2] - eye[2];
+                let h = (dx * dx + dz * dz).sqrt();
+                if h > 0.1 {
+                    let (fx, fz) = (-f64::from(game.yaw).to_radians().sin(), f64::from(game.yaw).to_radians().cos());
+                    let _ = (fx, fz);
+                    m::set_move(1.0, 0.0, false, false);
                 } else {
-                    dyaw
-                };
-                let dpitch = (-((log[1] - eye[1]).abs()).atan2(((log[0] - eye[0]).powi(2) + (log[2] - eye[2]).powi(2)).sqrt()) as f32) - pitch;
-                game.pitch += if dpitch.abs() > turn_step {
-                    dpitch.signum() * turn_step
-                } else {
-                    dpitch
-                };
-                m::note_rotation(game.yaw, game.pitch);
-                // Hold left only when crosshair hits a log within reach
-                let (fyaw, fpitch) = (game.yaw.to_radians(), game.pitch.to_radians());
-                let fdir: [f64; 3] = [
-                    -(fyaw as f64).sin() * (fpitch as f64).cos(),
-                    -(fpitch as f64).sin(),
-                    (fyaw as f64).cos() * (fpitch as f64).cos(),
-                ];
-                if let Some(hit) = game.clip_ray_fluids(eye, fdir, 4.2, false) {
-                    let hname = block_name(game, hit.pos[0], hit.pos[1], hit.pos[2]);
-                    if is_spruce_wood(&hname) {
-                        game.left = true;
-                        m::note_interaction();
-                    }
+                    m::clear_move();
                 }
             }
         }
@@ -2120,148 +2455,122 @@ fn spruce_farm_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
     if slot < 4 {
         let [sx, sz] = slots[slot as usize];
         let top_name = block_name(game, sx, ground_y + 1, sz);
-        let soil_name = block_name(game, sx, ground_y, sz);
         if !is_spruce_sapling_name(&top_name) {
-            // Break leaves if present
-            if top_name == "minecraft:spruce_leaves" {
-                // Select axe and break
-                if axe_slot >= 0 {
+            let clearable = top_name == "minecraft:spruce_leaves"
+                || top_name == "minecraft:short_grass"
+                || top_name == "minecraft:fern"
+                || top_name == "minecraft:moss_carpet"
+                || top_name == "minecraft:snow";
+            if clearable {
+                if axe_slot >= 0 && game.selected != axe_slot as usize {
                     game.selected = axe_slot as usize;
                     crate::game::remote::kit_argusbot_remote::sync_carried(game);
                 }
                 let c = [sx as f64 + 0.5, ground_y as f64 + 1.5, sz as f64 + 0.5];
-                let (fyaw, fpitch) = (game.yaw.to_radians(), game.pitch.to_radians());
-                let fdir: [f64; 3] = [
-                    -(fyaw as f64).sin() * (fpitch as f64).cos(),
-                    -(fpitch as f64).sin(),
-                    (fyaw as f64).cos() * (fpitch as f64).cos(),
-                ];
+                spruce_aim_step(game, eye, c);
+                let fdir = spruce_look_dir(game);
                 if let Some(hit) = game.clip_ray_fluids(eye, fdir, 4.2, false) {
                     let hname = block_name(game, hit.pos[0], hit.pos[1], hit.pos[2]);
-                    if hname == "minecraft:spruce_leaves" {
+                    if hname == top_name {
                         game.left = true;
                         m::note_interaction();
                     }
                 }
                 return;
             }
-            // Ensure sapling available
             let sapling = find_sapling(game);
             let sap_slot = sapling.map(|(s, _)| s);
             if sap_slot.is_none() {
                 game.native_chat("ArgusBot: Out of spruce saplings, stopping.");
                 m::set_started(false);
+                m::set_task("idle");
                 reset_state(game);
                 return;
             }
             // Never place slots[3] unless slots[0..3] have saplings
             if slot == 3 {
-                let mut all_planted = true;
-                for i in 0..3 {
+                let all_planted = (0..3).all(|i| {
                     let [x, z] = slots[i];
-                    if !is_spruce_sapling_name(&block_name(game, x, ground_y + 1, z)) {
-                        all_planted = false;
-                        break;
-                    }
-                }
+                    is_spruce_sapling_name(&block_name(game, x, ground_y + 1, z))
+                });
                 if !all_planted {
+                    *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                     return;
                 }
             }
-            // Select sapling
             match sap_slot {
-                Some(-2) => {} // offhand
+                Some(-2) => {
+                    if axe_slot >= 0 && game.selected != axe_slot as usize {
+                        game.selected = axe_slot as usize;
+                        crate::game::remote::kit_argusbot_remote::sync_carried(game);
+                    }
+                }
+                Some(-1) => {}
                 Some(s) => {
-                    game.selected = s as usize;
-                    crate::game::remote::kit_argusbot_remote::sync_carried(game);
+                    if game.selected != s as usize {
+                        game.selected = s as usize;
+                        crate::game::remote::kit_argusbot_remote::sync_carried(game);
+                    }
                 }
                 None => return,
             }
-            // Smoothly aim at top center
             let target = [sx as f64 + 0.5, ground_y as f64 + 1.0, sz as f64 + 0.5];
-            let (fyaw, fpitch) = (game.yaw.to_radians(), game.pitch.to_radians());
-            let fdir: [f64; 3] = [
-                -(fyaw as f64).sin() * (fpitch as f64).cos(),
-                -(fpitch as f64).sin(),
-                (fyaw as f64).cos() * (fpitch as f64).cos(),
-            ];
+            spruce_aim_step(game, eye, target);
+            let cd = *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+            if cd > 0 {
+                *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = cd - 1;
+                return;
+            }
+            let fdir = spruce_look_dir(game);
             if let Some(hit) = game.clip_ray_fluids(eye, fdir, 4.2, false) {
                 if hit.pos[0] == sx && hit.pos[1] == ground_y && hit.pos[2] == sz {
-                    let cd = *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
-                    if cd <= 0 {
-                        game.right = true;
-                        m::note_interaction();
-                        *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) =
-                            m::jitter(3, 1);
-                    }
+                    game.right = true;
+                    m::note_interaction();
+                    *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) =
+                        m::jitter(3, 1);
                 }
-            }
-            // Smooth rotation toward target
-            let dx = target[0] - eye[0];
-            let dy = target[1] - eye[1];
-            let dz = target[2] - eye[2];
-            let horizontal = (dx * dx + dz * dz).sqrt();
-            if horizontal > 1.0e-6 || dy.abs() > 1.0e-6 {
-                let tyaw = (-dx).atan2(dz).to_degrees() as f32;
-                let tpitch = (-dy).atan2(horizontal).to_degrees() as f32;
-                let dyaw = wrap_yaw(tyaw - game.yaw);
-                let turn_step = 25.0;
-                game.yaw += if dyaw.abs() > turn_step {
-                    dyaw.signum() * turn_step
-                } else {
-                    dyaw
-                };
-                let dpitch = tpitch - game.pitch;
-                game.pitch += if dpitch.abs() > turn_step {
-                    dpitch.signum() * turn_step
-                } else {
-                    dpitch
-                };
-                m::note_rotation(game.yaw, game.pitch);
             }
             return;
         }
-        // Slot has sapling, advance
         *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = slot + 1;
         *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         return;
     }
 
-    // Wait phase: all 4 planted, rest aim on slot 0
+    // Wait phase: all 4 planted, check for growth or popped saplings
     *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    let grown = slots.iter().any(|&[x, z]| {
+        ((ground_y + 1)..=(ground_y + 4)).any(|y| is_spruce_wood(&block_name(game, x, y, z)))
+    });
+    let all_saplings = slots.iter().all(|&[x, z]| {
+        is_spruce_sapling_name(&block_name(game, x, ground_y + 1, z))
+    });
+    if grown || !all_saplings {
+        *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *m::SPRUCE_WAIT_TICKS.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        return;
+    }
+    let mut wait_ticks = *m::SPRUCE_WAIT_TICKS.lock().unwrap_or_else(|e| e.into_inner());
+    wait_ticks += 1;
+    *m::SPRUCE_WAIT_TICKS.lock().unwrap_or_else(|e| e.into_inner()) = wait_ticks;
+    if wait_ticks >= 200 {
+        *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *m::SPRUCE_WAIT_TICKS.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        return;
+    }
     let target = [
         slots[0][0] as f64 + 0.5,
         ground_y as f64 + 1.5,
         slots[0][1] as f64 + 0.5,
     ];
-    let dx = target[0] - eye[0];
-    let dy = target[1] - eye[1];
-    let dz = target[2] - eye[2];
-    let horizontal = (dx * dx + dz * dz).sqrt();
-    if horizontal > 1.0e-6 || dy.abs() > 1.0e-6 {
-        let tyaw = (-dx).atan2(dz).to_degrees() as f32;
-        let tpitch = (-dy).atan2(horizontal).to_degrees() as f32;
-        let dyaw = wrap_yaw(tyaw - game.yaw);
-        let turn_step = 25.0;
-        game.yaw += if dyaw.abs() > turn_step {
-            dyaw.signum() * turn_step
-        } else {
-            dyaw
-        };
-        let dpitch = tpitch - game.pitch;
-        game.pitch += if dpitch.abs() > turn_step {
-            dpitch.signum() * turn_step
-        } else {
-            dpitch
-        };
-        m::note_rotation(game.yaw, game.pitch);
-    }
+    spruce_aim_step(game, eye, target);
 }
-
 fn reset_spruce_state() {
     *m::SPRUCE_PAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *m::SPRUCE_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     *m::SPRUCE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    *m::SPRUCE_GROUND_Y.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    *m::SPRUCE_WAIT_TICKS.lock().unwrap_or_else(|e| e.into_inner()) = 0;
 }
 
 fn farm(game: &mut crate::game::Game<'_>, c: &m::Config) {
@@ -2277,7 +2586,46 @@ fn farm(game: &mut crate::game::Game<'_>, c: &m::Config) {
     };
     let (px, py, pz) = (player.position.x, player.position.y, player.position.z);
     let (bx, by, bz) = (px.floor() as i32, (py + 0.25).floor() as i32, pz.floor() as i32);
-    if gourd_lane_tick(game, c) {
+    // Only run gourd lane if no other mature crops are nearby
+    let mut has_other_crops = false;
+    'outer: for dy in -1..=2 {
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                let (x, y, z) = (bx + dx, by + dy, bz + dz);
+                let name = &game.res.facts().get(game.world.block(x, y, z)).name;
+                let is_other = matches!(
+                    &**name,
+                    "minecraft:wheat"
+                        | "minecraft:carrots"
+                        | "minecraft:potatoes"
+                        | "minecraft:beetroots"
+                        | "minecraft:nether_wart"
+                        | "minecraft:cocoa"
+                );
+                if is_other {
+                    let age = game
+                        .pack
+                        .assets
+                        .registry
+                        .state(game.world.block(x, y, z))
+                        .and_then(|s| s.properties.get("age"))
+                        .map(String::as_str);
+                    let mature = match &**name {
+                        "minecraft:wheat" | "minecraft:carrots" | "minecraft:potatoes" => age == Some("7"),
+                        "minecraft:beetroots" => age == Some("3"),
+                        "minecraft:nether_wart" => age == Some("3"),
+                        "minecraft:cocoa" => age == Some("2"),
+                        _ => false,
+                    };
+                    if mature {
+                        has_other_crops = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    if !has_other_crops && gourd_lane_tick(game, c) {
         return;
     }
     let mut best: Option<([f64; 3], f64)> = None;
@@ -2306,6 +2654,10 @@ fn farm(game: &mut crate::game::Game<'_>, c: &m::Config) {
                     continue;
                 }
                 let centre = [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5];
+                // Skip crops that are not visible (behind walls/blocks)
+                if los_blocked(game, eye, centre) {
+                    continue;
+                }
                 let d = ((centre[0] - eye[0]).powi(2)
                     + (centre[1] - eye[1]).powi(2)
                     + (centre[2] - eye[2]).powi(2))
@@ -2370,11 +2722,18 @@ fn farm(game: &mut crate::game::Game<'_>, c: &m::Config) {
     }
     let feet = game.world.block(nx.floor() as i32, by, nz.floor() as i32);
     let feet = game.res.facts().get(feet);
-    if feet.fluid_level > 0 {
+    if feet.fluid_level > 0 || hazard_name(&feet.name) {
         m::clear_move();
         return;
     }
-    let jump = target[1] > py + 0.6 || feet.full_collision;
+    let head = game.res.facts().get(game.world.block(nx.floor() as i32, by + 1, nz.floor() as i32));
+    if head.full_collision || head.fluid_level > 0 || hazard_name(&head.name) {
+        m::clear_move();
+        return;
+    }
+    // Don't jump onto farmland (would trample it)
+    let on_farmland = facts.name.as_ref() == "minecraft:farmland";
+    let jump = !on_farmland && (target[1] > py + 0.6 || feet.full_collision);
     m::set_move(1.0, 0.0, jump, false);
 }
 fn mine_survival(game: &mut crate::game::Game<'_>) {
@@ -2398,10 +2757,8 @@ fn mine_survival(game: &mut crate::game::Game<'_>) {
     let head_clear = !head.full_collision && head.fluid_level == 0;
     let hazard = foot.fluid_level > 0
         || head.fluid_level > 0
-        || foot.name.contains("lava")
-        || head.name.contains("lava")
-        || foot.name.contains("water")
-        || head.name.contains("water");
+        || hazard_name(&foot.name)
+        || hazard_name(&head.name);
     if hazard {
         game.left = false;
         m::clear_move();
@@ -2422,6 +2779,12 @@ fn mine_survival(game: &mut crate::game::Game<'_>) {
         } else {
             [f64::from(tx) + 0.5, f64::from(feet) + 1.5, f64::from(tz) + 0.5]
         };
+        let block_name = if !foot_clear { &foot.name } else { &head.name };
+        if protected_block(block_name) {
+            game.left = false;
+            m::clear_move();
+            return;
+        }
         aim_at(game, target);
         game.left = true;
         m::note_interaction();
@@ -2431,7 +2794,7 @@ fn mine_survival(game: &mut crate::game::Game<'_>) {
     game.left = false;
     let ground = game.world.block(tx, feet - 1, tz);
     let ground = game.res.facts().get(ground);
-    if ground.full_collision && ground.fluid_level == 0 {
+    if ground.full_collision && ground.fluid_level == 0 && !hazard_name(&ground.name) {
         m::set_move(1.0, 0.0, false, false);
     } else {
         m::clear_move();
@@ -2576,7 +2939,6 @@ fn warden_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
             s.3 = 0;
             s.4 = 0;
             *WARDEN_ARRIVAL.lock().unwrap_or_else(|e| e.into_inner()) = (0, false);
-            *WARDEN_POS.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0, 0);
             *WARDEN_BACK_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             m::debug_log(c, &format!("WARDEN waiting {}t", s.1));
         }
@@ -2617,22 +2979,37 @@ fn warden_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
                 if ticks <= 0 {
                     s.0 = 6;
                     s.1 = 20 + (m::rng_next() % 81) as i32;
-                } else {
-                    let mut side = if left { 1.0 } else { -1.0 };
-                    let mut safe = false;
-                    if let Some(feet) = game
-                        .player
-                        .as_ref()
-                        .map(|p| [p.position.x, p.position.y, p.position.z])
-                    {
-                        let (_, left_axis) = yaw_axes(game.yaw);
+            } else if let Some(p) = game.player.as_ref() {
+                    let feet = [p.position.x, p.position.y, p.position.z];
+                    let eye = game.eye_position().unwrap_or([feet[0], feet[1] + 1.5, feet[2]]);
+                    let warden_dist = nearest_warden(game, 16.0).map(|w| {
+                        ((w[0] - eye[0]).powi(2)
+                            + (w[1] - eye[1]).powi(2)
+                            + (w[2] - eye[2]).powi(2))
+                        .sqrt()
+                    });
+                    let (forward_axis, left_axis) = yaw_axes(game.yaw);
+                    if warden_dist.is_some_and(|d| d > 2.5) {
+                        let ahead = [
+                            feet[0] + forward_axis[0] * 1.2,
+                            feet[1],
+                            feet[2] + forward_axis[1] * 1.2,
+                        ];
+                        if safe_stand(game, ahead) {
+                            m::set_move(1.0, 0.0, false, false);
+                        } else {
+                            m::clear_move();
+                        }
+                    } else {
+                        let mut side = if left { 1.0 } else { -1.0 };
                         let first = [
                             feet[0] + left_axis[0] * f64::from(side) * 1.2,
                             feet[1],
                             feet[2] + left_axis[1] * f64::from(side) * 1.2,
                         ];
-                        safe = safe_stand(game, first);
-                        if !safe {
+                        let safe = if safe_stand(game, first) {
+                            true
+                        } else {
                             let second = [
                                 feet[0] - left_axis[0] * f64::from(side) * 1.2,
                                 feet[1],
@@ -2640,14 +3017,16 @@ fn warden_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
                             ];
                             if safe_stand(game, second) {
                                 side = -side;
-                                safe = true;
+                                true
+                            } else {
+                                false
                             }
+                        };
+                        if safe {
+                            m::set_move(0.0, side, false, false);
+                        } else {
+                            m::clear_move();
                         }
-                    }
-                    if safe {
-                        m::set_move(0.0, side, false, false);
-                    } else {
-                        m::clear_move();
                     }
                 }
             }
@@ -2734,8 +3113,8 @@ fn warden_tick(game: &mut crate::game::Game<'_>, c: &m::Config) {
                                 if d > 2.9 && d <= 16.0 && safe_stand(game, ahead) {
                                     m::set_move(1.0, 0.0, false, false);
                                     approaching = true;
+                                    s.4 = 0;
                                 }
-                                s.4 = 0;
                             }
                         }
                     }

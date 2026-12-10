@@ -1,11 +1,12 @@
 // Draws the ArgusBot menu over its own mod screen.
+// Runs at HEAD of `native_screen_render_post`; `screen` is the hook's `ScreenView`.
 fn argusbot_menu_render(
     game: &crate::game::Game<'_>,
     batch: &mut horizon_client::hud::HudBatch,
-    screen: &NativeScreenView<'_>,
+    screen: &mod_api::ScreenView<'_>,
 ) {
     use crate::game::kit_argusbot as m;
-    if !game.native_on(m::ID) || game.native_mod_screen() != Some(m::ID) {
+    if !game.on(m::ID) || game.mod_screen() != Some(m::ID) {
         return;
     }
     let c = m::current();
@@ -40,7 +41,7 @@ fn argusbot_menu_render(
             game.native_fill(batch, [x - 2.0, y - 2.0, m::MENU_COL_W - 6.0, m::MENU_ROW], 0x50_FFFFFF);
         }
         let color = if i == 0 {
-            if m::started() { 0xFFFF_7070 } else { 0xFF70FF_70 }
+            if m::started() { 0xFFFF_7070 } else { 0xFF70_FF70 }
         } else if label.ends_with("ON") {
             0xFF70_FF70
         } else if label.ends_with("OFF") {

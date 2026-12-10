@@ -45,7 +45,8 @@ pub(crate) fn sync_carried(game: &mut crate::game::Game<'_>) {
 
 /// Starts item use through Horizon's authoritative remote path (main, then off hand).
 pub(crate) fn use_remote(game: &mut crate::game::Game<'_>) {
-    game.remote_use();
+    // The attempt the use key makes on its press; `Held` is the repeat while it stays down.
+    game.remote_use(mod_api::InteractionAttempt::Press);
 }
 
 /// Releases the active remote use (sends Serverbound action 6).

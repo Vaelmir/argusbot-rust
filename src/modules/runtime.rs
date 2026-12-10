@@ -1,4 +1,4 @@
-﻿// ArgusBot: client-side bot core for Horizon. No licensing, no Discord.
+// ArgusBot: client-side bot core for Horizon. No licensing, no Discord.
 // Settings and state live here; the hook files apply them to the game.
 
 pub const ID: &str = "argusbot";
@@ -14,7 +14,8 @@ pub const KEYS: &[[&str; 3]] = &[
 ];
 
 pub const HUD_CORNER: usize = 0;
-pub const HUD_INK: u32 = 0xFFFFFF;
+// ARGB: the hooks' text drawing skips a fully transparent colour, so white is opaque.
+pub const HUD_INK: u32 = 0xFFFF_FFFF;
 pub const HUD_BACKGROUND: u32 = 0x7800_0000;
 
 pub const EAT_STEPS: &[i32] = &[6, 10, 14, 18];
@@ -28,6 +29,7 @@ pub struct Config {
     pub mine_skyblock: bool,
     pub mine_survival: bool,
     pub fight_mobs: bool,
+    pub smart_weapon: bool,
     pub warden_task: bool,
     pub warden_wait_preset: i32,
     pub aim_assist: bool,
@@ -51,6 +53,7 @@ impl Default for Config {
             mine_skyblock: false,
             mine_survival: false,
             fight_mobs: false,
+            smart_weapon: true,
             warden_task: false,
             warden_wait_preset: 1,
             aim_assist: false,
@@ -95,6 +98,7 @@ pub fn ensure_config(read: impl Fn(&str) -> Option<String>) -> Config {
         mine_skyblock: read_bool(&read, "mine_skyblock", d.mine_skyblock),
         mine_survival: read_bool(&read, "mine_survival", d.mine_survival),
         fight_mobs: read_bool(&read, "fight_mobs", d.fight_mobs),
+        smart_weapon: read_bool(&read, "smart_weapon", d.smart_weapon),
         warden_task: read_bool(&read, "warden_task", d.warden_task),
         warden_wait_preset: read("warden_wait_preset")
             .and_then(|v| v.trim().parse::<i32>().ok())
@@ -129,6 +133,20 @@ pub fn current() -> Config {
         .unwrap_or_default()
 }
 
+static WAS_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Drops the cached config when the window comes back to the world, so edits made on the
+/// game's own settings page (Options > Mods) are read again. The bot's menu edits are kept:
+/// they are stored first, on the tick that sees them.
+pub fn refresh_after_screen(game: &crate::game::Game<'_>) {
+    use std::sync::atomic::Ordering;
+    let playing = game.playing();
+    if WAS_PLAYING.swap(playing, Ordering::Relaxed) || !playing || menu_dirty() {
+        return;
+    }
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn update_config(f: impl FnOnce(&mut Config)) -> Config {
     let mut guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = guard.clone().unwrap_or_default();
@@ -138,7 +156,8 @@ pub fn update_config(f: impl FnOnce(&mut Config)) -> Config {
 }
 
 pub fn store_settings(c: &Config, mut set: impl FnMut(&str, &str)) {
-    let b = |v: bool| if v { "1" } else { "0" };
+    // The game's settings read a toggle as "true"/"false" (`SettingSpec::read`).
+    let b = |v: bool| if v { "true" } else { "false" };
     set("enabled", b(c.enabled));
     set("hud", b(c.hud));
     set("auto_farm", b(c.auto_farm));
@@ -146,6 +165,7 @@ pub fn store_settings(c: &Config, mut set: impl FnMut(&str, &str)) {
     set("mine_skyblock", b(c.mine_skyblock));
     set("mine_survival", b(c.mine_survival));
     set("fight_mobs", b(c.fight_mobs));
+    set("smart_weapon", b(c.smart_weapon));
     set("warden_task", b(c.warden_task));
     set("warden_wait_preset", &c.warden_wait_preset.to_string());
     set("aim_assist", b(c.aim_assist));
@@ -169,12 +189,12 @@ pub fn set_started(v: bool) {
     STARTED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-static LAST_START_KEY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static LAST_START_KEY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 
 pub fn start_key_ready(now: i64) -> bool {
     use std::sync::atomic::Ordering;
     let last = LAST_START_KEY.load(Ordering::Relaxed);
-    if last != 0 && now >= last && now - last < 5 {
+    if last != i64::MIN && now >= last && now - last < 5 {
         return false;
     }
     LAST_START_KEY.store(now, Ordering::Relaxed);
@@ -279,7 +299,7 @@ pub fn on_join() {
     set_started(false);
     set_task("idle");
     set_eat_state(0, false, 0, false);
-    LAST_START_KEY.store(0, std::sync::atomic::Ordering::Relaxed);
+    LAST_START_KEY.store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn setting_rows(c: &Config) -> Vec<String> {
@@ -301,6 +321,7 @@ pub fn setting_rows(c: &Config) -> Vec<String> {
         format!("Spruce farm: {}  [>]", on(c.spruce_farm)),
         format!("Auto sell: {}  [>]", on(c.auto_sell)),
         format!("Warden wait: run {}  [>]", c.warden_wait_preset + 1),
+        format!("Smart weapon: {}  [>]", on(c.smart_weapon)),
     ]
 }
 
@@ -322,9 +343,10 @@ pub fn cycle_setting(c: &mut Config, button: usize) {
         10 => c.warden_task = !c.warden_task,
         11 => c.aim_assist = !c.aim_assist,
         12 => c.debug = !c.debug,
-        13 => c.auto_sell = !c.auto_sell,
-        14 => c.warden_wait_preset = (c.warden_wait_preset + 1) % 4,
-        15 => c.spruce_farm = !c.spruce_farm,
+        13 => c.spruce_farm = !c.spruce_farm,
+        14 => c.auto_sell = !c.auto_sell,
+        15 => c.warden_wait_preset = (c.warden_wait_preset + 1) % 4,
+        16 => c.smart_weapon = !c.smart_weapon,
         _ => {}
     }
 }
@@ -349,7 +371,7 @@ pub fn hud_lines(c: &Config, pos: Option<(f64, f64, f64)>, env: &str) -> Vec<Str
 
 pub fn status_line(c: &Config) -> String {
     format!(
-        "{} {} - {}; task {}; hunger {}; eat<= {}, farm {}, idle {}, sky {}, survival {}, fight {}, warden {}, aim {}, spruce {}",
+        "{} {} - {}; task {}; hunger {}; eat<= {}, farm {}, idle {}, sky {}, survival {}, fight {}, weapon {}, warden {}, aim {}, spruce {}",
         NAME,
         VERSION,
         if c.enabled { "enabled" } else { "disabled" },
@@ -361,6 +383,7 @@ pub fn status_line(c: &Config) -> String {
         c.mine_skyblock,
         c.mine_survival,
         c.fight_mobs,
+        c.smart_weapon,
         c.warden_task,
         c.aim_assist,
         c.spruce_farm
@@ -390,6 +413,9 @@ pub fn apply_command(c: &mut Config, args: &[&str]) -> Result<String, String> {
         ["home"] => {
             if !c.has_home {
                 return Err("No home set. Use /ab sethome first.".into());
+            }
+            if !started() {
+                return Err("Start the bot first (/ab start).".into());
             }
             set_home_mode(true);
             Ok("Walking home.".into())
@@ -424,6 +450,7 @@ pub fn apply_command(c: &mut Config, args: &[&str]) -> Result<String, String> {
                 "sell" => c.auto_sell = !c.auto_sell,
                 "debug" => c.debug = !c.debug,
                 "spruce" => c.spruce_farm = !c.spruce_farm,
+                "weapon" => c.smart_weapon = !c.smart_weapon,
                 _ => return Err(format!("Unknown toggle '{what}'. Try /ab help.")),
             }
             Ok(format!("{} {}", what, if before == *c { "unchanged" } else { "toggled" }))
@@ -433,11 +460,16 @@ pub fn apply_command(c: &mut Config, args: &[&str]) -> Result<String, String> {
 }
 
 pub fn usage() -> &'static str {
-    "/ab status | start | stop | home | sethome | record | toggle <farm|idle|skyblock|survival|fight|warden|aim|eat|debug|spruce> | eat <0..20>"
+    "/ab status | start | stop | home | sethome | sell | stats | record | warden <0..3> | toggle <farm|idle|skyblock|survival|fight|warden|aim|eat|notify|sell|debug|spruce|weapon> | eat <0..20>"
 }
 
 
 pub const MAX_REACH: f64 = 3.0;
+
+pub fn screen_allows_bot(game: &crate::game::Game<'_>) -> bool {
+    game.screen == crate::game::Screen::Playing
+        || (game.screen == crate::game::Screen::Mod && game.mod_screen() == Some(ID))
+}
 
 static ATTACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SNAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -454,13 +486,6 @@ pub fn warden_wait(preset: i32) -> i32 {
         _ => (2400, 4800),
     };
     min + (rng_next() % (max - min + 1) as u64) as i32
-}
-pub fn within_reach(eye: [f64; 3], target: [f64; 3], max: f64) -> bool {
-    let d = ((target[0] - eye[0]).powi(2)
-        + (target[1] - eye[1]).powi(2)
-        + (target[2] - eye[2]).powi(2))
-    .sqrt();
-    d <= max
 }
 
 pub fn note_attack() {
@@ -633,6 +658,8 @@ static MOVE: std::sync::Mutex<MoveIntent> = std::sync::Mutex::new(MoveIntent {
 pub static SPRUCE_PAD: std::sync::Mutex<Option<[[i32; 2]; 4]>> = std::sync::Mutex::new(None);
 pub static SPRUCE_SLOT: std::sync::Mutex<i32> = std::sync::Mutex::new(0);
 pub static SPRUCE_COOLDOWN: std::sync::Mutex<i32> = std::sync::Mutex::new(0);
+pub static SPRUCE_GROUND_Y: std::sync::Mutex<i32> = std::sync::Mutex::new(0);
+pub static SPRUCE_WAIT_TICKS: std::sync::Mutex<i32> = std::sync::Mutex::new(0);
 
 pub fn set_move(forward: f32, strafe: f32, jump: bool, sneak: bool) {
     if let Ok(mut m) = MOVE.lock() {
@@ -721,6 +748,7 @@ pub fn menu_labels(c: &Config) -> Vec<String> {
         format!("Aim assist: {}", on(c.aim_assist)),
         format!("Spruce farm: {}", on(c.spruce_farm)),
         format!("Warden wait: run {}", c.warden_wait_preset + 1),
+        format!("Smart weapon: {}", on(c.smart_weapon)),
     ]
 }
 
@@ -738,7 +766,7 @@ pub fn menu_hit(rect: [f32; 4], mouse: [f32; 2]) -> Option<usize> {
     }
     let col = if x < MENU_PAD + MENU_COL_W { 0 } else if x < MENU_PAD + MENU_COL_W * 2.0 { 1 } else { return None };
     let index = col * 9 + row as usize;
-    (index < 17).then_some(index)
+    (index < 18).then_some(index)
 }
 
 static CLOSE_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -772,7 +800,7 @@ pub fn menu_activate(c: &mut Config, index: usize) {
         3 => 2,
         4 => 3,
         5 => 4,
-        6 => 13,
+        6 => 14,
         7 => 12,
         8 => 5,
         9 => 6,
@@ -781,8 +809,9 @@ pub fn menu_activate(c: &mut Config, index: usize) {
         12 => 9,
         13 => 10,
         14 => 11,
-        15 => 15,
-        16 => 14,
+        15 => 13,
+        16 => 15,
+        17 => 16,
         _ => return,
     };
     cycle_setting(c, settings_index);
@@ -796,6 +825,7 @@ mod tests {
         let c = Config::default();
         assert!(c.enabled && c.hud && c.auto_eat);
         assert!(!c.auto_farm && !c.mine_skyblock && !c.mine_survival && !c.fight_mobs);
+        assert!(c.smart_weapon);
         assert_eq!(c.eat_below, 14);
     }
 
@@ -878,6 +908,13 @@ mod tests {
         assert!(start_key_ready(50));
         assert!(!start_key_ready(54));
         assert!(start_key_ready(55));
+    }
+    #[test]
+    fn start_key_debounce_handles_zero_tick() {
+        on_join();
+        assert!(start_key_ready(0));
+        assert!(!start_key_ready(1));
+        assert!(start_key_ready(6));
     }
     #[test]
     fn golden_apple_ids_match() {
